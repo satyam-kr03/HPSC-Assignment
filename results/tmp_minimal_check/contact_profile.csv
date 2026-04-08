@@ -1,2 +1,0 @@
-method,N,threads,chunk,dt,t_end,n_steps,use_parallel,total_runtime_s,contact_runtime_s,candidate_pairs,particle_contacts,wall_contacts,correctness_checks,max_force_diff
-grid,1,1,16,1e-05,0.0001,10,0,0.002107721,0.001820037,0,0,0,0,0
