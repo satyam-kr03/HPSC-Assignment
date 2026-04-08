@@ -1,0 +1,573 @@
+\documentclass[conference]{IEEEtran}
+% \IEEEoverridecommandlockouts
+\usepackage[top=0.75in, bottom=1.06in, left=0.625in, right=0.625in, columnsep=0.245in]{geometry}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{url}
+\usepackage{stfloats}
+\usepackage{amsmath}
+
+
+\begin{document}
+
+\title{OpenMP Parallelisation of Particle Simulator}
+
+\author{
+\IEEEauthorblockN{
+Satyam Kumar
+}
+
+\IEEEauthorblockA{
+HPSC 2026 Assignment 1
+}
+
+\IEEEauthorblockA{
+Email: b22236@students.iitmandi.ac.in 
+}
+}
+
+\maketitle
+
+\begin{abstract}
+
+This report details the design, implementation, verification, and performance analysis of a C++ discrete element method (DEM) simulator for spherical particles under gravity and wall constraints.
+The simulator supports both serial and OpenMP-parallel execution, with a focus on accurate contact modeling and efficient contact force computation.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+A discrete element method (DEM), also called a distinct element method, is any of a family of numerical methods for computing the motion and effect of a large number of small particles.
+This assignment presents the implementation of a C++ DEM solver supporting both single-threaded (serial) and OpenMP-parallel execution, primarily addressing the gravitational dynamics of spherical particles subject to wall constraints.
+The simulator delivers reproducible CSV output that is well-suited for post-processing, with support for user-defined values of timestep, particle count, output frequency, and various solver parameters.
+
+The primary objectives are to demonstrate a correct and efficient implementation, to verify numerical behavior on canonical problems, and to provide a workflow for performance comparison. 
+Key validation tests include simulating free-fall against exact analytical solutions, maintaining constant velocity when no forces are applied, and observing damped bounce behavior with contact damping.
+The report therefore emphasizes solver design, verification results, and runtime profiling for both serial and parallel execution.
+
+
+
+\section{Mathematical Formulation}
+
+\subsection{Problem Setting}
+
+We consider a system of $N$ spherical particles undergoing translational motion
+inside a fixed cuboidal domain (box) $\Omega = [0, L_x] \times [0, L_y] \times [0, L_z]$.
+Rotational dynamics are ignored. The state of particle $i$ at time $t$ is
+fully described by its position $\mathbf{x}_i \in \mathbb{R}^3$, velocity
+$\mathbf{v}_i \in \mathbb{R}^3$, mass $m_i$, and radius $R_i$.
+
+\subsection{Physical Model}
+
+The translational motion of each particle is governed by Newton's second law,
+
+\begin{equation}
+    m_i \frac{d\mathbf{v}_i}{dt} = \mathbf{F}_i, \qquad
+    \frac{d\mathbf{x}_i}{dt} = \mathbf{v}_i,
+    \label{eq:eom}
+\end{equation}
+
+where $\mathbf{F}_i$ is the total force acting on particle $i$. This force
+comprises three parts:
+
+\begin{equation}
+    \mathbf{F}_i = m_i \mathbf{g}
+                 + \sum_{\substack{j=1 \\ j \neq i}}^{N} \mathbf{F}_{ij}^{c}
+                 + \mathbf{F}_{i}^{w},
+    \label{eq:force}
+\end{equation}
+
+where $\mathbf{g} = (0, 0, -g)^\top$ is gravitational acceleration,
+$\mathbf{F}_{ij}^{c}$ is the contact force exerted on particle $i$ by
+particle $j$, and $\mathbf{F}_{i}^{w}$ is the net force from all wall
+contacts.
+
+\subsection{Particle Contact Model}
+
+Contact forces are modelled using a linear spring-dashpot law acting in the
+normal direction only. For a pair of particles $(i, j)$, we define the
+centre-to-centre vector, separation distance, and outward unit normal as:
+
+\begin{equation}
+    \mathbf{r}_{ij} = \mathbf{x}_j - \mathbf{x}_i, \qquad
+    d_{ij}          = \|\mathbf{r}_{ij}\|,           \qquad
+    \hat{\mathbf{n}}_{ij} = \frac{\mathbf{r}_{ij}}{d_{ij}}.
+    \label{eq:geometry}
+\end{equation}
+
+The scalar overlap between the two particles is:
+
+\begin{equation}
+    \delta_{ij} = R_i + R_j - d_{ij}.
+    \label{eq:overlap}
+\end{equation}
+
+A contact exists when $\delta_{ij} > 0$. Under this condition, the normal
+component of relative velocity at the contact point is:
+
+\begin{equation}
+    v_{n,ij} = \left(\mathbf{v}_j - \mathbf{v}_i\right) \cdot \hat{\mathbf{n}}_{ij}.
+    \label{eq:vrel}
+\end{equation}
+
+The contact force is then defined as:
+
+\begin{equation}
+    F_n = k_n \delta_{ij} - \gamma_n v_{n,ij},
+    \label{eq:fn_raw}
+\end{equation}
+
+where $k_n > 0$ is the normal spring stiffness and $\gamma_n \geq 0$ is the
+viscous damping coefficient. To prevent non-physical attractive forces during
+separation, we apply clamping to $F_n$: 
+
+\begin{equation}
+    F_n \leftarrow \max(0, F_n).
+    \label{eq:fn_clamp}
+\end{equation}
+
+The vector contact force on particle $i$ is then:
+
+\begin{equation}
+    \mathbf{F}_{ij}^{c} = F_n \hat{\mathbf{n}}_{ij}.
+    \label{eq:contact_force}
+\end{equation}
+
+By Newton's third law, particle $j$ receives the reaction force
+$\mathbf{F}_{ji}^{c} = -\mathbf{F}_{ij}^{c}$.
+
+\subsection{Wall Contact}
+
+Each face of the domain is treated as a rigid flat wall. The same
+spring-dashpot model is applied to calculate the force whenever a particle overlaps a wall. For example, for the
+lower $z$-wall ($z = 0$), the overlap and inward wall normal are:
+
+\begin{equation}
+    \delta_w = R_i - z_i, \qquad \hat{\mathbf{n}}_w = (0, 0, 1)^\top.
+    \label{eq:wall_overlap}
+\end{equation}
+
+When $\delta_w > 0$, the wall force is
+
+\begin{equation}
+    \mathbf{F}_{i}^{w,z} = \max\!\left(0,\; k_n \delta_w
+                           - \gamma_n (-v_{z,i})\right) \hat{\mathbf{n}}_w,
+    \label{eq:wall_force}
+\end{equation}
+
+where $v_{z,i}$ is the $z$-component of $\mathbf{v}_i$ and the sign convention
+ensures the damping term opposes inward motion. The remaining five walls are
+handled analogously, yielding the total wall force $\mathbf{F}_i^w$.
+
+% \subsection{Material Parameters}
+
+% The model requires two material parameters: the normal stiffness $k_n$ and
+% the damping coefficient $\gamma_n$. These are related to physically measurable
+% quantities. The coefficient of restitution $e$ and the binary collision time
+% $t_c$ for two identical particles of effective mass
+% $m_\text{eff} = m_i m_j / (m_i + m_j)$ are
+
+% \begin{equation}
+%     t_c = \pi \sqrt{\frac{m_\text{eff}}{k_n - \gamma_n^2 / (4 m_\text{eff})}},
+%     \qquad
+%     e   = \exp\!\left(-\frac{\gamma_n \, t_c}{2 m_\text{eff}}\right).
+%     \label{eq:restitution}
+% \end{equation}
+
+% Given a desired $e$ and $t_c$, equations \eqref{eq:restitution} can be
+% inverted to obtain $k_n$ and $\gamma_n$ suitable for the simulation.
+
+% ---------------------------------------------------------------
+\section{Numerical Algorithm}
+
+Time integration is performed using a semi-implicit Euler scheme. Let
+$\Delta t$ denote the timestep size. The update equations are:
+
+\begin{align}
+    \mathbf{v}_i^{n+1} &= \mathbf{v}_i^{n}
+                          + \frac{\mathbf{F}_i^{n}}{m_i}\,\Delta t,
+                          \label{eq:vel_update} \\[4pt]
+    \mathbf{x}_i^{n+1} &= \mathbf{x}_i^{n}
+                          + \mathbf{v}_i^{n+1}\,\Delta t.
+                          \label{eq:pos_update}
+\end{align}
+
+Updating velocity before position improves long-time energy behaviour
+relative to the explicit Euler method, at no additional computational cost.
+
+\subsection{Per-Timestep Procedure}
+
+At each timestep, the following operations are performed in order:
+
+\begin{enumerate}
+
+    \item Initialise particle forces with gravity:
+    \[
+        \mathbf{F}_i \leftarrow m_i\mathbf{g} \quad \text{for all } i.
+    \]
+
+    \item For each particle pair $(i,\,j)$ with $i < j$:
+    \begin{itemize}
+        \item Compute relative position $\mathbf{r}_{ij}$, distance
+              $d_{ij}$, and overlap $\delta_{ij}$.
+        \item If $\delta_{ij} > 0$, compute the normal contact force $F_n$
+              and apply equal and opposite contributions to
+              $\mathbf{F}_i$ and $\mathbf{F}_j$.
+    \end{itemize}
+    Only pairs with $i < j$ are evaluated, exploiting Newton's third law
+    to halve the number of force evaluations.
+
+    \item For each particle $i$ and each wall
+          $w \in \{x_{\min}, x_{\max}, y_{\min}, y_{\max},
+                   z_{\min}, z_{\max}\}$:
+    \begin{itemize}
+        \item Compute wall overlap $\delta_w$.
+        \item If $\delta_w > 0$, compute and accumulate the wall force
+              into $\mathbf{F}_i$.
+    \end{itemize}
+
+    \item Integrate velocities and positions using
+          \eqref{eq:vel_update}--\eqref{eq:pos_update}.
+
+    \item Compute diagnostics (kinetic energy, contact count, etc.)
+          and write output if required.
+
+\end{enumerate}
+
+The simulation advances by repeating this procedure until the final
+simulation time is reached.
+
+\subsection{Timestep Selection}
+
+The timestep must be small enough to resolve contact dynamics accurately.
+A stable and accurate integration requires
+
+\begin{equation}
+    \Delta t \leq \frac{t_c}{n_c},
+    \label{eq:dt_criterion}
+\end{equation}
+
+where $t_c$ is the binary collision duration and $n_c \approx 10$--$50$ is
+the number of timesteps per collision. All simulations in this work use
+$n_c = 20$ unless stated otherwise.
+
+\subsection{Computational Complexity}
+
+The dominant cost per timestep is the particle--particle loop, which
+performs $N(N-1)/2$ pair evaluations, giving $\mathcal{O}(N^2)$ complexity.
+For the particle counts considered here ($N \leq 5000$), this contact search
+accounts for the majority of total runtime. This bottleneck motivates the
+OpenMP parallelisation described in Section~\ref{sec:parallel} and the
+neighbour-search optimisation discussed in Section~\ref{sec:neighbour}.
+
+
+
+\section{Verification and Testing}
+\label{sec:verification}
+
+To verify physical correctness and numerical behavior, three canonical tests were used: 
+(i) free-fall under gravity, (ii) constant-velocity advection without forces, and (iii) damped bounce against a rigid wall.
+
+
+\subsection{Test 1: Free-fall (analytical comparison)}
+A single particle is initialized at height $z_0$ with zero initial vertical velocity, with gravity as the only force.
+The analytical solution is
+\begin{equation}
+z(t) = z_0 - \frac{1}{2}gt^2, \qquad v_z(t) = -gt.
+\end{equation}
+The numerical trajectory is compared against this solution over time.
+In addition, timestep-refinement runs are used to assess temporal convergence by plotting final-position error versus $\Delta t$ on log--log axes.
+The observed trend is approximately first-order, consistent with an explicit first-order time integration scheme.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/verification_and_testing/freefall_compare.png}
+    \caption{Numerical versus analytical trajectory.}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/verification_and_testing/error_vs_timestep.png}
+    \caption{Absolute error versus timestep.}
+\end{figure}
+
+\subsection{Test 2: Constant velocity (force-free invariance)}
+With gravity and contacts disabled, particles should preserve constant velocity:
+\begin{equation}
+\mathbf{v}(t)=\mathbf{v}_0,\qquad \mathbf{x}(t)=\mathbf{x}_0+\mathbf{v}_0 t.
+\end{equation}
+Verification checks that velocity drift remains near machine precision and that position error grows only at the expected truncation/roundoff level.
+This test confirms that no spurious accelerations are introduced by the integrator or parallel force-accumulation path.
+
+
+\subsection{Test 3: Particle bounce}
+A particle is dropped onto a wall with damping enabled in the contact model.
+Expected behavior is a sequence of rebounds with decreasing peak height (energy dissipation) and bounded interpenetration.
+The test passes when rebound maxima are monotonically reduced and penetration stays below the configured tolerance bound.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/verification_and_testing/bounce_height_vs_time.png}
+    \caption{Bouncing behaviour of a particle under gravity.}
+\end{figure}
+
+
+\section{Profiling Results}
+\label{sec:profiling-results}
+
+We profiled the implementation under representative workloads to identify runtime and resource bottlenecks. The main results are summarized as follows.
+
+Table~\ref{tab:profiling-summary} presents aggregate timing and memory statistics, while Figure~\ref{fig:runtime-breakdown} illustrates the runtime breakdown across major components.
+
+For a serial execution with parameters $N=5000$, $\Delta t=10^{-5}$, and $t_{\mathrm{end}}=0.01$ compiled at \texttt{-O2} optimization level:
+\begin{itemize}
+    \item Total wall-clock runtime: $20.21$ s
+    \item Peak memory usage: $\approx 4.5$ MB (RSS)
+\end{itemize}
+
+The runtime distribution is heavily skewed:
+\begin{itemize}
+    \item \texttt{compute\_particle\_contacts}: $99.20\%$ ($20.04$ s)
+    \item I/O operations: $0.63\%$ ($0.128$ s)
+    \item \texttt{integrate\_particles}: $0.086\%$
+    \item \texttt{compute\_wall\_contacts}: $0.047\%$
+    \item \texttt{add\_gravity}: $0.030\%$
+    \item \texttt{zero\_forces}: $0.009\%$
+\end{itemize}
+
+When the same serial case was compiled at \texttt{-O0}, the total runtime increased to $250.41$ s, corresponding to a slowdown of approximately $12.4\times$ compared to \texttt{-O2}. 
+
+This demonstrates that the all-pairs contact kernel within \texttt{compute\_particle\_contacts} dominates the computational cost and benefits strongly from compiler optimizations. Therefore, priority in future optimization and parallelization should be given to this routine.
+
+\begin{table}[t]
+\centering
+\caption{Serial profiling summary for $N=5000$, $\Delta t=10^{-5}$, $t_{\mathrm{end}}=0.01$.}
+\label{tab:profiling-summary}
+\begin{tabular}{lcc}
+\hline
+Metric & \texttt{-O0} & \texttt{-O2} \\
+\hline
+Total runtime (s) & 250.41 & 20.21 \\
+Peak RSS (MB) & 4.6 & 4.5 \\
+\texttt{compute\_particle\_contacts} share (\%) & 99.73 & 99.20 \\
+I/O share (\%) & 0.083 & 0.63 \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/profiling/runtime_breakdown_o2.png}
+    \caption{Runtime breakdown for the serial \texttt{-O2} run at $N=5000$.}
+    \label{fig:runtime-breakdown}
+\end{figure}
+
+
+
+\section{Parallel Implementation}
+
+Following a straightforward rule, the OpenMP implementation parallelizes independent per-particle update loops directly and applies explicit conflict protection when parallelizing pairwise contact evaluations.
+In this simulator, the dominant cost is the all-pairs particle contact loop, so most parallel effort is focused there.
+
+Routines responsible for force reset, gravity addition, wall-contact verification, kinetic-energy accumulation, and time integration process each particle index individually in every iteration.
+These loops are mapped to OpenMP \texttt{parallel for} regions, with reductions used where a global scalar is accumulated (for example, contact counts and kinetic energy). 
+A small-size guard is used so that very small problems can run without parallel overhead.
+
+Handling the particle–particle contact kernel requires a more subtle approach. Each interacting pair $(i,j)$ contributes equal and opposite forces to \texttt{particle i} and \texttt{particle j}. Direct updates to the shared force arrays by multiple threads lead to race conditions.
+To avoid this, each thread accumulates contact forces into private force buffers and processes a subset of the outer-loop indices using dynamic scheduling. 
+After handling all particle pairs, a dedicated merge step adds the thread-local force buffers to the global force arrays. This two-stage approach delivers both correctness and efficient parallelism for the expensive contact calculations.
+
+Overall, OpenMP is used here as shared-memory loop parallelism with reductions and thread-private temporaries. 
+The implementation intentionally keeps the serial code structure intact so that the parallel version can be easily validated against it, while benefiting from speedup on multi-core CPUs.
+
+\label{sec:parallel}
+
+\section{Performance Analysis}
+
+We report runtime $T(p)$, speedup $S(p)$, and efficiency $E(p)$ for number of threads $p$, where
+\[
+S(p)=\frac{T_{\mathrm{base}}}{T(p)}, \qquad
+E(p)=\frac{S(p)}{p}.
+\]
+Here, $T(p)$ is wall-clock execution time, $S(p)$ measures improvement relative to a baseline run, and $E(p)$ measures how effectively added workers are utilized.
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/scaling/efficiency_N1000.png}
+    \caption{Parallel Efficiency versus Number of Threads.}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/scaling/speedup_N1000.png}
+    \caption{Parallel Speedup versus Number of Threads.}
+\end{figure}
+
+For small problem sizes ($N=200$), parallel execution provides no benefit: the runtime rises from $0.043$\,s with $p=1$ to $0.071$\,s with $p=8$. Speedup remains below 1 across all thread counts, indicating that overheads dominate the execution.
+
+For medium-sized inputs ($N=1000$), parallelization helps up to a moderate number of threads. Speedup reaches $S(2)=1.689$ and $S(8)=2.225$, but efficiency declines from $E(2)=0.845$ to $E(8)=0.278$, reflecting diminishing returns.
+
+For large inputs ($N=5000$), scaling is strong initially, with speedup improving to $S(2)=1.879$ and efficiency $E(2)=0.939$. However, performance then saturates, reaching only $S(8)=2.174$ and $E(8)=0.272$. This behavior points to limitations imposed by serial portions of the code and/or parallelization overheads such as synchronization, memory bandwidth constraints, or load imbalance.
+
+Overall, results indicate a practical operating region around $p=2$--$4$ for larger workloads, while small workloads should remain serial.
+
+
+\begin{table}[h]
+\centering
+\caption{Scaling summary and interpretation.}
+\label{tab:scaling-interpretation}
+% p{4cm} sets the column to a fixed width of 4cm and wraps text
+\begin{tabular}{lc p{2.5cm}} 
+\hline
+Input size & Key observation & Interpretation \\
+\hline
+$N=200$  & $S(p)<1$ for $p=2,4,8$ & Parallel overhead dominates; use $p=1$. \\
+$N=1000$ & $S(2)=1.689$, $S(8)=2.225$ & Useful speedup, but diminishing returns after $p=2$--$4$. \\
+$N=5000$ & $S(2)=1.879$, $S(8)=2.174$ & Good initial scaling, then saturation due to bottlenecks. \\
+\hline
+\end{tabular}
+\end{table}
+
+\section{Bonus Extensions}
+
+\subsection{Neighbour Search}
+\label{sec:neighbour}
+
+To reduce the $\mathcal{O}(N^2)$ cost of all-pairs contact detection, a uniform-grid
+cell-linked-list neighbour search was implemented. Particles are binned into cells of
+size $h \approx 2R_{\max}$; candidate checks are restricted to the 27-cell Moore
+neighbourhood.
+
+Correctness was validated by comparing contact counts and per-particle force components
+against brute force for $N = 200, 1000, 5000$ over 999 steps. All checks passed with
+zero force discrepancy.
+
+Table~\ref{tab:neighbor-comparison} reports median serial runtimes (3 repeats,
+$\Delta t = 10^{-5}$, $t_{\mathrm{end}} = 0.01$\,s). The grid method is slower for
+$N = 200$ due to build/traversal overhead, but delivers $5\times$ and $34\times$
+speedups at $N = 1000$ and $5000$, respectively — reflecting a $435\times$ reduction
+in candidate pairs at $N = 5000$ ($1.25 \times 10^{10} \to 2.87 \times 10^{7}$).
+Neighbour search is therefore beneficial beyond a crossover near $N \approx 500$--$1000$,
+but not universally.
+
+\begin{table}[h]
+\centering
+\caption{Brute-force vs.\ grid neighbour search (serial, median of 3 runs).}
+\label{tab:neighbor-comparison}
+\begin{tabular}{c|cc|c}
+\hline
+$N$ & $T_{\mathrm{bf}}$ (s) & $T_{\mathrm{grid}}$ (s) & Speedup \\
+\hline
+200  & 0.0435  & 0.1059 & $0.41\times$ \\
+1000 & 0.8441  & 0.1659 & $5.09\times$ \\
+5000 & 21.1149 & 0.6178 & $34.18\times$ \\
+\hline
+\end{tabular}
+\end{table}
+
+\subsection{Scientific Investigation: Effect of Timestep}
+\label{sec:damping}
+
+We swept the normal damping coefficient $\gamma_n \in \{1, 5, 20, 50\}$ across two
+scenarios.
+
+Single-particle rebound ($N=1$, $\Delta t = 10^{-5}$, $t_{\mathrm{end}} = 1.0$\,s):
+first rebound height decreases monotonically from $0.496$\,m to $0.317$\,m as $\gamma_n$
+increases (Table~\ref{tab:bonus-damping-summary}), confirming stronger dissipation and
+lower effective restitution at higher damping.
+
+Multi-particle box ($N=200$, $\Delta t = 10^{-5}$,
+$t_{\mathrm{end}} = 0.8$\,s): final mean height is nearly constant (${\approx}0.452$\,m)
+across the sweep, while kinetic energy and contact count vary non-monotonically.
+
+
+\begin{table}[h]
+\centering
+\caption{Damping study summary for single-particle rebound and multi-particle box.}
+\label{tab:bonus-damping-summary}
+\begin{tabular}{c|c|c|c}
+\hline
+$\gamma_n$ & Rebound height (m) & Final KE (J) & Mean contacts \\
+\hline
+1  & 0.4958 & 1090.46 & 21.31 \\
+5  & 0.4771 & 1352.67 & 15.99 \\
+20 & 0.4145 & 3553.14 & 16.74 \\
+50 & 0.3173 & 5464.11 & 20.90 \\
+\hline
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/bonus_damping/single_height_vs_time.png}
+    \caption{Particle height vs. time for different damping coefficients.}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/bonus_damping/single_rebound_height_vs_bounce.png}
+    \caption{Rebound height vs. bounce number for different damping coefficients.}
+\end{figure}
+
+\begin{figure}[t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/bonus_damping/single_kinetic_energy_vs_time.png}
+    \caption{Kinetic energy vs. time for different damping coefficients.}
+\end{figure}
+
+\subsection{Scientific Investigation: Effect of Damping}
+
+We ran experiments to assess how timestep size $\Delta t$ affects the accuracy and stability of free-fall trajectories under gravity. The following observations were made:
+
+\begin{itemize}
+\item The free-fall trajectories remain stable for all tested timesteps, with no visible numerical changes over $0.1\,\mathrm{s}$.
+\item Accuracy improves as $\Delta t$ decreases: the log--log error plot follows an approximately linear $O(\Delta t)$ trend, so halving $\Delta t$ roughly halves the position error.
+\item Total mechanical energy shows a monotonic negative drift for all cases, indicating numerical dissipation from the time integrator.
+\item The magnitude of energy drift increases with larger $\Delta t$, so smaller timesteps better preserve physical fidelity.
+\end{itemize}
+
+\begin{figure}[!t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/bonus_timestep/trajectory_comparison.png}
+    \caption{Numerical vs. analytical trajectories for different timesteps.}
+\end{figure}
+
+\begin{figure}[!t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/bonus_timestep/error_vs_timestep.png}
+    \caption{Error vs. timestep for different timesteps.}
+\end{figure}
+
+\begin{figure}[!t]
+    \centering
+    \includegraphics[width=\columnwidth]{figures/bonus_timestep/energy_evolution.png}
+    \caption{Energy drift with changing timestep.}
+\end{figure}
+
+\section{Discussion and Conclusions}
+
+Here we implemented a C++ discrete element method (DEM) simulator for spherical particles under gravity and wall constraints, with both serial and OpenMP-parallel execution modes. 
+Verification tests against analytical solutions for free-fall, constant-velocity cases, and damped bouncing confirmed that the simulator correctly captures the expected physical behavior.
+
+In each validation case, the simulation outputs aligned closely with analytical benchmarks or expected physical responses, confirming the validity of the contact model and time integration scheme.
+Profiling results confirmed that the all-pairs contact loop dominates execution time, which motivated the addition of OpenMP parallelization and neighbour-search enhancements. The parallel version delivered respectable speedup for large problems, while overheads limited gains on smaller inputs.
+
+Overall, this work demonstrates a correct and efficient implementation of a DEM solver, with clear validation and performance analysis. 
+
+\section*{Source Code}
+
+The complete source code, build instructions, and scripts that have been used
+for this work are available at:
+
+\url{https://github.com/satyam-kr03/HPSC-Assignment}
+
+\section*{Use of AI Tools}
+AI tools were used for assistance in debugging,
+structuring, visualization and documentation. All outputs were verified for
+correctness.
+
+\end{document}
